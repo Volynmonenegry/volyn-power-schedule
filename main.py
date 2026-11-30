@@ -16,9 +16,10 @@ except Exception:
     KYIV_TZ = None
 
 # --- НАЛАШТУВАННЯ TELEGRAM (токен і канал беремо ТІЛЬКИ зі змінних середовища) ---
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9095679047:AAHM6iBir2yhMWtro88qQ7TlbR0xWEkVNRk").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "-1004351416914").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 STATE_FILE = "state.json"
+TOMORROW_STATE_FILE = "state_tomorrow.json"
 LOG_FILE = "history.log"
 
 # --- НАЛАШТУВАННЯ API ВОЛИНЬОБЛЕНЕРГО ---
@@ -139,6 +140,52 @@ def save_state(data_dict, path=STATE_FILE, schedule_date=None):
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def load_state_raw(path=STATE_FILE):
+    """Повертає (дата_у_файлі, дані) без перевірки на поточний день."""
+    if not os.path.exists(path):
+        return None, None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw or raw == "{}":
+            return None, None
+        payload = json.loads(raw)
+        return payload.get("date"), deserialize_data(payload.get("data"))
+    except Exception:
+        return None, None
+
+
+def persist_state_to_git(paths):
+    """
+    У GitHub Actions одразу комітить файли стану в репозиторій.
+    Без цього стан живе лише до кінця (або обриву) запуску, і новий запуск
+    починає зі старого state.json та заново надсилає «новий» графік.
+    """
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        return
+    import subprocess
+
+    def run(*cmd, check=True):
+        return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+    try:
+        branch = os.getenv("GITHUB_REF_NAME", "main")
+        run("git", "config", "user.name", "github-actions[bot]")
+        run("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+        for p in paths:
+            if os.path.exists(p):
+                run("git", "add", "-f", p)
+        if run("git", "diff", "--cached", "--quiet", check=False).returncode == 0:
+            return
+        run("git", "commit", "-m", "Update schedule state [skip ci]")
+        run("git", "pull", "--rebase", "--autostash", "origin", branch)
+        run("git", "push", "origin", f"HEAD:{branch}")
+        print("💾 Стан закомічено в репозиторій")
+    except Exception as e:
+        err = getattr(e, "stderr", "") or str(e)
+        print(f"⚠️ Не вдалося закомітити стан: {err}")
 
 
 def append_change_log(caption_html, log_path=LOG_FILE):
@@ -840,6 +887,22 @@ def _process_slot_update(slot_name, entry, state_path, save_state_file=True):
 
     last_data = load_state(state_path, schedule_date=sched_date)
 
+    # Початок нового дня: графік, який уже відправляли як «завтра», є базою порівняння
+    if slot_name == "today" and last_data is None:
+        seed = load_state(TOMORROW_STATE_FILE, schedule_date=sched_date)
+        if seed is not None:
+            prev_date, prev_raw = load_state_raw(state_path)
+            if (
+                prev_raw is not None
+                and prev_date != sched_date.isoformat()
+                and current_data == prev_raw
+                and current_data != seed
+            ):
+                print(f"⏳ [{slot_name}] API ще віддає вчорашній графік — чекаємо новий.")
+                return None
+            last_data = seed
+            print(f"🌅 [{slot_name}] Новий день: за основу взято графік, відправлений як «завтра».")
+
     if current_data != last_data:
         is_empty = len(current_data) == 0
         print(f"🔄 [{slot_name}] Виявлено зміни в графіку ({sched_date})! Малюємо та відправляємо...")
@@ -863,12 +926,17 @@ def _process_slot_update(slot_name, entry, state_path, save_state_file=True):
     return current_data
 
 
+def process_all_slots(schedules):
+    _process_slot_update("today", schedules.get("today"), STATE_FILE, save_state_file=True)
+    if schedules.get("tomorrow"):
+        _process_slot_update("tomorrow", schedules.get("tomorrow"), TOMORROW_STATE_FILE, save_state_file=True)
+    persist_state_to_git([STATE_FILE, TOMORROW_STATE_FILE])
+
+
 def run_single_check(save_source_gpv=False):
     print(f"\n[{get_now().strftime('%H:%M:%S')}] Перевіряємо оновлення (режим --once)...")
     schedules = fetch_schedules_from_site(save_source_gpv=save_source_gpv)
-    _process_slot_update("today", schedules.get("today"), STATE_FILE, save_state_file=True)
-    if schedules.get("tomorrow"):
-        _process_slot_update("tomorrow", schedules.get("tomorrow"), "state_tomorrow.json", save_state_file=True)
+    process_all_slots(schedules)
 
 
 if __name__ == "__main__":
@@ -942,9 +1010,7 @@ if __name__ == "__main__":
         try:
             print(f"\n[{get_now().strftime('%H:%M:%S')}] Перевіряємо оновлення...")
             schedules = fetch_schedules_from_site(save_source_gpv=args.save_source_gpv)
-            _process_slot_update("today", schedules.get("today"), STATE_FILE, save_state_file=True)
-            if schedules.get("tomorrow"):
-                _process_slot_update("tomorrow", schedules.get("tomorrow"), "state_tomorrow.json", save_state_file=True)
+            process_all_slots(schedules)
         except Exception as e:
             print(f"Сталася помилка під час циклу: {e}")
 
