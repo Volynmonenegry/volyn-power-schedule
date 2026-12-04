@@ -747,16 +747,39 @@ def apply_queue_overrides(base_data, overrides):
     return data
 
 
+def build_queue_summary(current_data):
+    """Рядок «в середньому N годин на чергу» + години по кожній черзі у 3 стовпці."""
+    hours = {}
+    for r, q in enumerate(queues):
+        slots = sum(1 for c in range(NUM_INTERVALS) if current_data.get((r, c)))
+        hours[q] = slots * 0.5
+
+    avg = sum(hours.values()) / len(queues)
+    lines = [f"🪫 В середньому {avg:.1f} годин на чергу"]
+
+    # стовпці: 1.1-2.2 | 3.1-4.2 | 5.1-6.2
+    for i in range(4):
+        row = []
+        for col in range(3):
+            q = queues[col * 4 + i]
+            row.append(f"◾️ <b>{q}</b> {hours[q]:.1f}")
+        lines.append("  ".join(row))
+    return "\n".join(lines)
+
+
 def generate_caption(current_data, prev_data, is_empty, schedule_date=None):
     target_date = schedule_date or get_now().date()
     date_str = target_date.strftime("%d.%m.%Y")
-    caption = f"📅 <b>{date_str} - Оновлено ГПВ</b>\n\n"
+    action = "Додано" if prev_data is None else "Оновлено"
+    header = f"📌 <b>{date_str} - {action} ГПВ</b>"
 
     if is_empty:
-        return caption + "✅ <b>БЕЗ ВІДКЛЮЧЕНЬ!</b>"
+        return header + "\n\n✅ <b>БЕЗ ВІДКЛЮЧЕНЬ!</b>"
+
+    base = header + "\n" + build_queue_summary(current_data)
 
     if prev_data is None:
-        return caption + "⚡ <b>Оновлений графік відключень</b>"
+        return base
 
     added_slots = []
     removed_slots = []
@@ -772,7 +795,7 @@ def generate_caption(current_data, prev_data, is_empty, schedule_date=None):
                 removed_slots.append((row, col))
 
     if not added_slots and not removed_slots:
-        return caption + "🤷‍♂️ Змін немає."
+        return base + "\n\n🤷‍♂️ Змін немає."
 
     def get_intervals(slots):
         by_row = {}
@@ -794,7 +817,7 @@ def generate_caption(current_data, prev_data, is_empty, schedule_date=None):
             result.append((r, start, prev))
         return result
 
-    def build_section(slots, sign):
+    def build_section(slots, emoji, title, sign):
         total_h = len(slots) * 0.5
         groups = {}
         for r, st, en in get_intervals(slots):
@@ -805,28 +828,69 @@ def generate_caption(current_data, prev_data, is_empty, schedule_date=None):
             time_str = f"{sh:02d}:{sm:02d}-{eh:02d}:{em:02d}"
             dur = (en - st + 1) * 0.5
             groups.setdefault((time_str, dur), []).append(queues[r])
-        return total_h, groups
 
+        text = f"{emoji} <b>{title} ({sign}{total_h:.1f}):</b>\n"
+        for (time_str, dur), q_list in groups.items():
+            text += f"◾️ {', '.join(q_list)}: {sign}{dur:.1f}  {time_str}\n"
+        return text.strip()
+
+    parts = [base]
+    # 🔴 червоний — відключення додали, 🟢 зелений — відключення прибрали
     if added_slots:
-        total_h, groups = build_section(added_slots, "+")
-        caption += f"🟢 <b>Додано відключення (+{total_h:.1f}):</b>\n"
-        for (time_str, dur), q_list in groups.items():
-            caption += f"◾️ {', '.join(q_list)}: +{dur:.1f}  {time_str}\n"
-        caption += "\n"
-
+        parts.append(build_section(added_slots, "🔴", "Додано відключення", "+"))
     if removed_slots:
-        total_h, groups = build_section(removed_slots, "-")
-        caption += f"🔴 <b>Прибрано відключення (-{total_h:.1f}):</b>\n"
-        for (time_str, dur), q_list in groups.items():
-            caption += f"◾️ {', '.join(q_list)}: -{dur:.1f}  {time_str}\n"
+        parts.append(build_section(removed_slots, "🟢", "Прибрано відключення", "-"))
 
-    return caption.strip()
+    return "\n\n".join(parts)
+
+
+TELEGRAM_CAPTION_LIMIT = 1024  # ліміт Telegram для підпису до фото
+TELEGRAM_MESSAGE_LIMIT = 4000  # ліміт звичайного повідомлення (з запасом)
+
+
+def _visible_len(html_text):
+    return len(re.sub(r"<[^>]+>", "", html_text))
+
+
+def split_caption(caption):
+    """Ділить підпис на частину під фото (до 1024 символів) і решту."""
+    if _visible_len(caption) <= TELEGRAM_CAPTION_LIMIT:
+        return caption, ""
+
+    blocks = caption.split("\n\n")
+    head_blocks = []
+    for block in blocks:
+        candidate = "\n\n".join(head_blocks + [block])
+        if _visible_len(candidate) > TELEGRAM_CAPTION_LIMIT:
+            break
+        head_blocks.append(block)
+
+    if not head_blocks:
+        head_blocks = [blocks[0]]
+
+    rest = "\n\n".join(blocks[len(head_blocks):])
+    return "\n\n".join(head_blocks), rest
+
+
+def _chunk_text(text, limit=TELEGRAM_MESSAGE_LIMIT):
+    chunks, current = [], ""
+    for line in text.split("\n"):
+        if current and len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def send_to_telegram(image_path, caption="Оновлений графік відключень ⚡"):
     if not BOT_TOKEN or not CHANNEL_ID:
         print("⚠️ Не задано BOT_TOKEN або CHANNEL_ID — пропускаємо відправку в Telegram.")
         return
+
+    head, rest = split_caption(caption)
 
     print(f"Відправляємо {image_path} в Telegram...")
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
@@ -835,7 +899,7 @@ def send_to_telegram(image_path, caption="Оновлений графік від
             files = {"photo": photo}
             data = {
                 "chat_id": CHANNEL_ID,
-                "caption": caption,
+                "caption": head,
                 "parse_mode": "HTML",
             }
             response = requests.post(url, files=files, data=data, timeout=30)
@@ -843,6 +907,18 @@ def send_to_telegram(image_path, caption="Оновлений графік від
                 print("✅ Картинку успішно відправлено в канал!")
             else:
                 print(f"❌ Помилка відправки в Telegram: {response.text}")
+                return
+
+        if rest:
+            msg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+            for chunk in _chunk_text(rest):
+                r = requests.post(
+                    msg_url,
+                    data={"chat_id": CHANNEL_ID, "text": chunk, "parse_mode": "HTML"},
+                    timeout=30,
+                )
+                if r.status_code != 200:
+                    print(f"❌ Помилка відправки продовження: {r.text}")
     except Exception as e:
         print(f"Помилка відправки: {e}")
 
